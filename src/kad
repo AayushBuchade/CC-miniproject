@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+
+import hashlib
+import threading
+import time
+import sys
+from typing import Dict, List, Optional
+import logging
+logging.getLogger("tornado.general").setLevel(logging.ERROR)
+try:
+    import msgpackrpc
+except Exception as e:
+    print("This program requires 'msgpack-rpc-python'. Install via: pip install msgpack-rpc-python", file=sys.stderr)
+    raise
+
+K = 4          # 每個節點最多記 4 個鄰居（總 contacts <= 4）
+ALPHA = 2      # 查找(find_node)時同時向 2 個節點發送請求
+MAINT_INTERVAL = 5.0  # 背景維護間隔，每 5 秒 ping 一次最多 4 節點
+
+
+def sha1_hex(s: str) -> str:
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+def xor_hex(a: str, b: str) -> int:
+    return int(a, 16) ^ int(b, 16)
+
+def _decode_str(v):
+    if isinstance(v, (bytes, bytearray)):
+        return v.decode("utf-8")
+    return v
+
+
+class KadNode:
+    def __init__(self, ip: str, port: int):
+        self.ip = ip
+        self.port = int(port)
+        self.node_id = sha1_hex(f"{self.ip}:{self.port}")
+
+        self._contacts: Dict[str, Dict] = {}
+        self._lock = threading.RLock()
+        self._alive = True
+        self._server = None
+
+        self._maint_thread = threading.Thread(target=self._maintenance_loop, daemon=True)
+        self._maint_thread_started = False
+
+    # -------------------- Helpers --------------------
+    def _as_contact_dict(self) -> Dict:
+        return {"ip": self.ip, "port": self.port, "node_id": self.node_id}
+
+    def _as_contact_list(self, c: Dict) -> List:
+        return [c["ip"], int(c["port"]), c["node_id"]]
+
+    def _add_contact(self, contact: Dict):
+        if not contact:
+            return
+
+        nid = contact.get("node_id")
+        if not isinstance(nid, str):
+            return
+
+        try:
+            int(nid, 16)
+        except Exception:
+            return
+
+        if nid == self.node_id:
+            return
+
+        ip = _decode_str(contact["ip"])
+        port = int(contact["port"])
+
+        with self._lock:
+            self._contacts[nid] = {"ip": ip, "port": port, "node_id": nid}
+
+            if len(self._contacts) > K:
+                items = list(self._contacts.items())
+                items.sort(key=lambda kv: xor_hex(kv[0], self.node_id), reverse=True)
+                keep = dict(items[:K])
+                self._contacts = keep
+
+    def _get_all_contacts(self) -> List[Dict]:
+        with self._lock:
+            return list(self._contacts.values())
+
+    # -------------------- Local find_node --------------------
+    def _local_find_node(self, key: str, src_contact: Optional[Dict] = None) -> List[List]:
+        if src_contact is not None:
+            try:
+                if isinstance(src_contact, list) and len(src_contact) == 3:
+                    ip, port, nid = src_contact
+                    ip = _decode_str(ip)
+                    nid = _decode_str(nid)
+                    self._add_contact({"ip": ip, "port": int(port), "node_id": nid})
+                elif isinstance(src_contact, dict):
+                    ip = _decode_str(src_contact.get("ip"))
+                    port = int(src_contact.get("port"))
+                    nid = _decode_str(src_contact.get("node_id"))
+                    self._add_contact({"ip": ip, "port": port, "node_id": nid})
+            except Exception:
+                pass
+
+        if isinstance(key, (bytes, bytearray)):
+            key = key.decode("utf-8")
+
+        try:
+            int(key, 16)
+        except Exception:
+            key = sha1_hex(str(key))
+
+        contacts = self._get_all_contacts()
+        contacts.append(self._as_contact_dict())
+
+        def sort_key(c):
+            return xor_hex(c["node_id"], key)
+
+        contacts.sort(key=sort_key)
+
+        result: List[List] = []
+        for c in contacts:
+            if c["node_id"] == self.node_id:
+                continue
+            result.append(self._as_contact_list(c))
+            if len(result) >= K:
+                break
+        return result
+
+    # -------------------- Iterative find --------------------
+    def _iterative_find(self, target: str) -> List[Dict]:
+        if isinstance(target, (bytes, bytearray)):
+            target = target.decode("utf-8")
+
+        try:
+            int(target, 16)
+        except Exception:
+            target = sha1_hex(str(target))
+
+        with self._lock:
+            known = list(self._contacts.values())
+        known.append(self._as_contact_dict())
+
+        def sort_key(c):
+            return xor_hex(c["node_id"], target)
+
+        candidates: Dict[str, Dict] = {c["node_id"]: c for c in known}
+        queried = set()
+        total_queries = 0
+        MAX_QUERIES = 32
+
+        while True:
+            frontier = [
+                c for c in sorted(candidates.values(), key=sort_key)
+                if (c["node_id"] not in queried) and (c["node_id"] != self.node_id)
+            ]
+
+            if not frontier or total_queries >= MAX_QUERIES:
+                break
+
+            batch = frontier[:ALPHA]
+            for c in batch:
+                if total_queries >= MAX_QUERIES:
+                    break
+
+                queried.add(c["node_id"])
+                try:
+                    cli = msgpackrpc.Client(msgpackrpc.Address(c["ip"], int(c["port"])))
+                    resp = cli.call("find_node_local", target, self.ping())
+                    total_queries += 1
+
+                    if isinstance(resp, list):
+                        for item in resp:
+                            if not (isinstance(item, list) and len(item) == 3):
+                                continue
+                            ip_raw, port_raw, nid_raw = item
+                            ip = _decode_str(ip_raw)
+                            nid = _decode_str(nid_raw)
+                            cand = {"ip": ip, "port": int(port_raw), "node_id": nid}
+
+                            if nid not in candidates:
+                                candidates[nid] = cand
+                                self._add_contact(cand)
+                except Exception:
+                    pass
+                finally:
+                    cli.close()
+
+        result = list(candidates.values())
+        result.sort(key=sort_key)
+        return result[:K]
+
+    # -------------------- Background maintenance --------------------
+    def _maintenance_loop(self):
+        while self._alive:
+            time.sleep(MAINT_INTERVAL)
+            if not self._alive:
+                break
+
+            to_check = self._get_all_contacts()[:K]
+            for c in to_check:
+                try:
+                    cli = msgpackrpc.Client(msgpackrpc.Address(c["ip"], int(c["port"])))
+                    resp = cli.call("ping")
+                    if isinstance(resp, list) and len(resp) == 3:
+                        ip_raw, port_raw, nid_raw = resp
+                        ip = _decode_str(ip_raw)
+                        nid = _decode_str(nid_raw)
+                        self._add_contact({"ip": ip, "port": int(port_raw), "node_id": nid})
+                except Exception:
+                    with self._lock:
+                        self._contacts.pop(c["node_id"], None)
+                finally:
+                    cli.close()
+
+    def _ensure_maint(self):
+        if not self._maint_thread_started:
+            self._maint_thread_started = True
+            self._maint_thread.start()
+
+    # -------------------- RPC methods --------------------
+    def create(self):
+        if not self._alive:
+            self._alive = True
+        with self._lock:
+            self._contacts.clear()
+
+        self._ensure_maint()
+        return self.ping()
+
+    def join(self, bootstrap_contact):
+        if not self._alive:
+            raise Exception("Node is not alive")
+
+        contact = None
+
+        if isinstance(bootstrap_contact, list) and len(bootstrap_contact) == 3:
+            ip_raw, port_raw, nid_raw = bootstrap_contact
+            ip = _decode_str(ip_raw)
+            nid = _decode_str(nid_raw)
+            contact = {"ip": ip, "port": int(port_raw), "node_id": nid}
+
+        elif isinstance(bootstrap_contact, dict):
+            ip = _decode_str(bootstrap_contact.get("ip"))
+            port_raw = bootstrap_contact.get("port")
+            nid = _decode_str(bootstrap_contact.get("node_id"))
+            contact = {"ip": ip, "port": int(port_raw), "node_id": nid}
+        else:
+            raise Exception("Invalid bootstrap contact format")
+
+        self._add_contact(contact)
+
+        try:
+            cli = msgpackrpc.Client(msgpackrpc.Address(contact["ip"], int(contact["port"])))
+            cli.call("ping", self.ping())
+        except Exception:
+            pass
+        finally:
+            cli.close()
+
+        _ = self.find_node(self.node_id)
+
+        for i in range(2):
+            rand_id = sha1_hex(f"{time.time()}-{self.port}-{i}")
+            try:
+                self.find_node(rand_id)
+            except Exception:
+                pass
+
+        self._ensure_maint()
+        return self.ping()
+
+    def ping(self, contact=None) -> List:
+        if contact is not None:
+            try:
+                if isinstance(contact, list) and len(contact) == 3:
+                    ip_raw, port_raw, nid_raw = contact
+                    ip = _decode_str(ip_raw)
+                    nid = _decode_str(nid_raw)
+                    self._add_contact({"ip": ip, "port": int(port_raw), "node_id": nid})
+
+                elif isinstance(contact, dict):
+                    ip = _decode_str(contact.get("ip"))
+                    port_raw = contact.get("port")
+                    nid = _decode_str(contact.get("node_id"))
+                    self._add_contact({"ip": ip, "port": int(port_raw), "node_id": nid})
+            except Exception:
+                pass
+
+        if not self._alive:
+            raise Exception("Node is killed")
+
+        return [self.ip, self.port, self.node_id]
+
+    def find_node(self, key: str) -> List:
+        if not self._alive:
+            raise Exception("Node is killed")
+
+        if isinstance(key, (bytes, bytearray)):
+            key = key.decode("utf-8")
+
+        try:
+            int(key, 16)
+        except Exception:
+            key = sha1_hex(str(key))
+
+        if key == self.node_id:
+            return self._as_contact_list(self._as_contact_dict())
+
+        candidates = self._iterative_find(key)
+        if not candidates:
+            return self._as_contact_list(self._as_contact_dict())
+
+        for c in candidates:
+            if c["node_id"] == key:
+                try:
+                    cli = msgpackrpc.Client(msgpackrpc.Address(c["ip"], int(c["port"])))
+                    resp = cli.call("ping")
+                    if isinstance(resp, list) and len(resp) == 3:
+                        ip_raw, port_raw, nid_raw = resp
+                        nid = _decode_str(nid_raw)
+                        if nid == key:
+                            ip = _decode_str(ip_raw)
+                            self._add_contact({"ip": ip, "port": int(port_raw), "node_id": nid})
+                            return [ip, int(port_raw), nid]
+                except Exception:
+                    pass
+                finally:
+                    cli.close()
+
+        best = candidates[0]
+        return self._as_contact_list(best)
+
+    def kill(self):
+        self._alive = False
+        try:
+            if self._server is not None:
+                self._server.stop()
+                self._server.close()
+        except Exception:
+            pass
+        return True
+
+
+# -------------------- Server bootstrap --------------------
+class KadHandler:
+    def __init__(self, node: KadNode):
+        self.node = node
+
+    def create(self):
+        return self.node.create()
+
+    def join(self, contact):
+        return self.node.join(contact)
+
+    def ping(self, contact=None):
+        return self.node.ping(contact)
+
+    def find_node(self, key):
+        return self.node.find_node(key)
+
+    def find_node_local(self, key, src_contact=None):
+        return self.node._local_find_node(key, src_contact)
+
+    def kill(self):
+        return self.node.kill()
+
+
+def serve(ip: str, port: int):
+    node = KadNode(ip, port)
+    handler = KadHandler(node)
+    server = msgpackrpc.Server(handler)
+    addr = msgpackrpc.Address(ip, int(port))
+    server.listen(addr)
+
+    node._server = server
+    server.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            server.stop()
+            server.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("Usage: ./kad <ip> <port>", file=sys.stderr)
+        sys.exit(1)
+    ip_arg = sys.argv[1]
+    port_arg = int(sys.argv[2])
+    serve(ip_arg, port_arg)
