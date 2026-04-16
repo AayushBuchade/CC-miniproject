@@ -1,0 +1,13 @@
+This is a sample test file for the Secure Cloud Storage System.
+This file will be divided into small chunks (2KB each).
+Each chunk will be encrypted using Fernet (AES-128 encryption).
+Then, these chunks will be distributed across node1, node2, and node3 folders.
+When you download this file, the system will:
+1. Fetch chunks from all nodes.
+2. Decrypt each chunk using the stored key.
+3. Merge them back into this original file.
+
+HDFS Simulation:
+- node1, node2, node3 represent different DataNodes.
+- metadata/file_registry.json represents the NameNode (tracking where chunks are).
+- Encryption adds a layer of security over the standard distributed file system.
